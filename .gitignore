@@ -1,0 +1,8 @@
+.DS_Store
+.env*
+__pycache__/
+.venv/
+node_modules/
+*.png
+!docs/demo.png
+!docs/social.png

@@ -1,0 +1,343 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src blob: data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>PixHunk · Screenshot review</title>
+<style>
+*{box-sizing:border-box}
+body{background:#f6f6f1;color:#202826;font:15px/1.45 system-ui;margin:0}
+main{max-width:1220px;margin:auto;padding:24px 4%}
+header,.line,.actions{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header{padding-bottom:18px;border-bottom:1px solid #d5d9d3}
+strong{font-size:22px;letter-spacing:-1px}
+i{display:inline-block;width:18px;height:18px;background:linear-gradient(90deg,#08776a 50%,#ef704c 50%);margin-right:9px;transform:rotate(-12deg)}
+h1{font-size:clamp(26px,4vw,43px);letter-spacing:-.05em;line-height:1.13;margin:26px 0 8px}
+p{margin:0 0 18px;color:#56635f}
+button,label{font:inherit}
+button{cursor:pointer;background:white;color:inherit;border:1px solid #ccd4cf;border-radius:8px;padding:9px 14px;font-weight:550}
+button:hover,button[aria-pressed=true]{background:#e0f3ec;border-color:#08776a}
+.primary{background:#125c51;color:white}
+.primary:hover{background:#18483f}
+.inputs,.metrics{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:16px}
+.inputs label{background:white;border:1px dashed #96aaa2;border-radius:10px;padding:12px;min-width:0;font-weight:600}
+input[type=file]{width:100%;display:block;margin-top:8px;font:13px system-ui}
+input::file-selector-button{border:0;background:#e9efea;padding:6px;border-radius:5px;cursor:pointer}
+input{accent-color:#107366;vertical-align:middle}
+.panel{background:white;padding:18px;border:1px solid #dce1dc;border-radius:14px;min-width:0}
+.grid{display:grid;grid-template-columns:1.8fr 1fr;gap:14px;margin:12px 0}
+.metrics{margin-top:10px;background:#152f2e;color:#eef7f4;border-radius:12px;padding:16px 20px}
+.metrics b{display:block;font:600 25px ui-monospace,monospace}
+.metrics span,small{font-size:13px}
+.metrics span{color:#c7d6d3}
+#new{color:#64ebcd}
+#both{color:#ffab85}
+canvas{display:block;width:100%;margin:14px auto 0;background:#eef0ef;object-fit:contain;max-height:520px}
+#regions{max-height:288px;overflow:auto}
+#regions button{display:block;text-align:left;width:100%;margin:8px 0}
+small{color:#56635f;font-weight:400}
+#status{font-weight:600}
+#status.error{color:#a32918}
+footer{padding:14px 0}
+textarea{width:100%;height:180px;margin-top:12px}
+@media(max-width:760px){.grid,.inputs{grid-template-columns:1fr}.metrics{padding:12px}.metrics b{font-size:18px}.metrics span{font-size:12px}.panel{padding:12px}}
+</style>
+<main>
+<header><strong><i></i>PixHunk</strong><div class="actions"><small>Local only · No uploads</small><button id="clear">Clear files</button><button id="demo">Load example</button></div></header>
+<h1>What changed between screenshots?</h1>
+<p>Add a repeat of the baseline to see which pixels also changed without your edit.</p>
+<div class="inputs">
+<label>1 &nbsp; Baseline<input id="a" type="file" accept="image/png"></label>
+<label>2 &nbsp; After edit<input id="b" type="file" accept="image/png"></label>
+<label>3 &nbsp; Baseline repeat · optional<input id="c" type="file" accept="image/png"></label>
+</div>
+<div class="line"><span id="status" role="status"></span>
+<label>Ignore channel shifts ≤ <output id="level">0</output> <input type="range" min="0" max="255" value="0" id="threshold"></label></div>
+<section id="results" hidden>
+<div class="metrics">
+<div><span>Total changed pixels</span><b id="total"></b></div>
+<div><span id="legend">Edit only</span><b id="new"></b></div>
+<div><span>Also varied in repeat</span><b id="both"></b></div>
+</div>
+<div class="grid">
+<div class="panel">
+<div class="line"><b>After edit</b><label><input type="checkbox" id="overlay" checked> Show changes</label></div>
+<canvas id="map" aria-label="Edited screenshot with change markers"></canvas>
+</div>
+<div class="panel">
+<div class="line"><b id="count"></b><small>Largest first</small></div>
+<div id="regions"></div>
+<div id="zoom"><div class="line"><small>Baseline</small><small>After edit</small></div><canvas id="crop" aria-label="Selected area before and after"></canvas></div>
+</div>
+</div>
+<div class="line"><small>Teal = change · Orange = overlap with repeat<br>Overlap can still include a real regression.</small>
+<div class="actions"><button id="save">Save map PNG</button><button id="copy" class="primary">Copy Markdown</button></div></div>
+<textarea hidden readonly id="report" aria-label="Markdown report"></textarea>
+</section>
+<footer><small>Use equal-size PNGs up to 8 megapixels each. Starting a new pair? Clear files first to remove any previous repeat.</small></footer>
+</main>
+<script>
+'use strict'
+const $ = id => document.getElementById(id)
+const teal = '#008976', orange = '#ec5a26'
+const fmt = n => n.toLocaleString('en-US')
+function surface(w,h) {
+  const el = document.createElement('canvas')
+  el.width=w
+  el.height=h
+  return el.getContext('2d',{willReadFrequently:true})
+}
+
+// Label changed pixels by whether the unchanged-build repeat varies there too.
+// Flood-fill occupied tiles separately for each class, keeping tight pixel bounds.
+function compare(a,b,c,w,h,t) {
+  const cols=Math.ceil(w/16), rows=Math.ceil(h/16)
+  const tiles = [new Map(),new Map()]
+  const mask=new Uint8Array(w*h)
+  const counts=[0,0]
+  function changed(other,i){
+    for(let k=i;k<i+4;k++) if(Math.abs(a[k]-other[k])>t) return true
+    return false
+  }
+  for(let p=0;p<mask.length;p++){
+    if(!changed(b,p*4)) continue
+    const kind=Number(!!c && changed(c,p*4))
+    mask[p]=kind+1
+    counts[kind]++
+    const x=p%w,y=Math.floor(p/w),key=Math.floor(y/16)*cols+Math.floor(x/16)
+    let r=tiles[kind].get(key)
+    if(!r) tiles[kind].set(key,r={x,y,right:x,bottom:y,n:0})
+    r.x=Math.min(r.x,x)
+    r.right=Math.max(r.right,x)
+    r.bottom=y
+    r.n++
+  }
+  const groups=[]
+  tiles.forEach((grid,kind)=>{
+    for(const start of grid.keys()){
+      const q=[start], r={kind,x:w,y:h,right:0,bottom:0,n:0}
+      while(q.length){
+        const key=q.pop(), cell=grid.get(key)
+        if(!cell) continue
+        grid.delete(key)
+        r.n+=cell.n
+        r.x=Math.min(r.x,cell.x)
+        r.y=Math.min(r.y,cell.y)
+        r.right=Math.max(r.right,cell.right)
+        r.bottom=Math.max(r.bottom,cell.bottom)
+        const cx=key%cols,cy=Math.floor(key/cols)
+        for(let y=Math.max(0,cy-1);y<=Math.min(cy+1,rows-1);y++)
+          for(let x=Math.max(0,cx-1);x<=Math.min(cx+1,cols-1);x++)
+            if(grid.has(y*cols+x)) q.push(y*cols+x)
+      }
+      groups.push({...r,w:r.right-r.x+1,h:r.bottom-r.y+1})
+    }
+  })
+  groups.sort((u,v)=>v.n-u.n)
+  return {groups,counts,mask}
+}
+
+function sample(step){
+  const g=surface(900,456)
+  function box(x,y,w,h,color,r=12){
+    g.fillStyle=color
+    g.beginPath()
+    g.roundRect(x,y,w,h,r)
+    g.fill()
+  }
+  function label(s,x,y,size=22,color='#252846'){
+    g.fillStyle=color
+    g.font='600 '+size+'px system-ui'
+    g.fillText(s,x,y)
+  }
+  box(0,0,900,456,'#eeedf7')
+  box(40,36,820,384,'white',20)
+  label('Northwind   /   Orders',80,100,27)
+  label('Synced  10:4'+[1,8,8][step],620,100,22,'#676681')
+  box(80,139,735,2,'#ecebf2')
+  box(80,180,126,100,'#e9e3ff')
+  box(119,203,48,55,'#5749b6',4)
+  box(126,211,34,39,'#a89aea',2)
+  label('Studio notebook',235,220,26)
+  label('Violet   ·   A5',235,256,21,'#6e6d84')
+  label(step===1?'$48.00':'$18.00',710,235,26)
+  label('1 item',80,365,20,'#6e6d84')
+  box(592,318,224,68,step===1?'#372782':'#604ac9')
+  label('Checkout',650,360,22,'white')
+  return g.canvas
+}
+
+let shots, result, selection, revision=0
+function type(k){return k?'Repeat overlap':shots[2]?'Edit only':'Changed'}
+function render(){
+  $('report').hidden=true
+  if(!shots) return
+  const [a,b,c]=shots, {width:w,height:h}=a
+  const pixels=s=>s?.getContext('2d').getImageData(0,0,w,h).data
+  result=compare(pixels(a),pixels(b),pixels(c),w,h,+$('threshold').value)
+  const {groups,counts:[fresh,both]}=result
+  $('results').hidden=false
+  $('total').textContent=fmt(fresh+both)
+  $('legend').textContent=c?'Edit only':'Changed · no repeat'
+  $('new').textContent=fmt(fresh)
+  $('both').textContent=c?fmt(both):'—'
+  $('regions').replaceChildren()
+  $('count').textContent=groups.length>100?'Top 100 of '+fmt(groups.length):groups.length+' region'+(groups.length===1?'':'s')
+  groups.slice(0,100).forEach((r,i)=>{
+    const btn=document.createElement('button')
+    btn.innerHTML='#'+(i+1)+' · '+type(r.kind)+' · '+fmt(r.n)+' px<br><small>x '+r.x+' &nbsp; y '+r.y+' &nbsp; / &nbsp; '+r.w+' × '+r.h+'</small>'
+    btn.onclick=()=>focusRegion(i)
+    $('regions').append(btn)
+  })
+  if(!groups.length) $('regions').textContent='No changes above this threshold.'
+  focusRegion(0)
+}
+function focusRegion(i){
+  selection=i
+  const r=result.groups[i], [a,b]=shots
+  Array.from($('regions').children).forEach((btn,j)=>btn.setAttribute('aria-pressed',i===j))
+  $('zoom').hidden=!r
+  if(r){
+    const x=Math.max(0,r.x-24),y=Math.max(0,r.y-24)
+    const w=Math.min(a.width,r.right+25)-x,h=Math.min(a.height,r.bottom+25)-y
+    const crop=$('crop'), scale=Math.min(420/w,300/h)
+    const cw=Math.ceil(scale*w),ch=Math.ceil(scale*h)
+    crop.width=cw*2+6
+    crop.height=ch
+    const g=crop.getContext('2d')
+    g.imageSmoothingEnabled=scale<1
+    ;[a,b].forEach((s,k)=>g.drawImage(s,x,y,w,h,k*(cw+6),0,cw,ch))
+  }
+  drawMap()
+}
+function drawMap(){
+  const b=shots[1], el=$('map')
+  el.width=b.width
+  el.height=b.height
+  const g=el.getContext('2d')
+  g.drawImage(b,0,0)
+  if(!$('overlay').checked) return
+  const data=g.getImageData(0,0,b.width,b.height)
+  const colors=[[0,137,118],[236,90,38]]
+  result.mask.forEach((m,p)=>{
+    if(!m) return
+    for(let k=0;k<3;k++) data.data[p*4+k]=data.data[p*4+k]*.55+colors[m-1][k]*.45
+    data.data[p*4+3]=255
+  })
+  g.putImageData(data,0,0)
+  const size=Math.max(15,Math.round(b.width/42))
+  result.groups.slice(0,100).forEach((r,i)=>{
+    const x=Math.max(1,r.x-5),y=Math.max(1,r.y-5)
+    g.lineWidth=i===selection?4:2
+    g.strokeStyle=g.fillStyle=r.kind?orange:teal
+    g.strokeRect(x,y,r.right+6-x,r.bottom+6-y)
+    const left=Math.max(0,Math.min(x,b.width-size*2)), top=y>size*1.5?y-size*1.5:y
+    g.fillRect(left,top,size*2,size*1.5)
+    g.font='bold '+size+'px monospace'
+    g.fillStyle='white'
+    g.textAlign='center'
+    g.fillText(i+1,left+size,top+size*1.1)
+  })
+}
+function markdown(){
+  const [a,,c]=shots, {groups,counts:[fresh,both]}=result
+  return [
+    '### PixHunk · '+a.width+' × '+a.height,
+    'Changed pixels: '+(fresh+both)+' · RGBA channel delta > '+$('threshold').value,
+    c?'Edit only: '+fresh+' · Repeat overlap: '+both+' (review both classes)':'No repeat supplied.',
+    'Top-left origin, zero-based pixels. Showing '+Math.min(100,groups.length)+' of '+groups.length+' regions.',
+    '', '| # | Class | x | y | Width | Height | Changed px |','|---|---|---|---|---|---|---|',
+    ...groups.slice(0,100).map((r,i)=>'| '+[i+1,type(r.kind),r.x,r.y,r.w,r.h,r.n].join(' | ')+' |')
+  ].join('\n')
+}
+$('copy').onclick=async()=>{
+  const out=$('report')
+  out.value=markdown()
+  out.hidden=false
+  out.select()
+  try{
+    await navigator.clipboard.writeText(out.value)
+    $('copy').textContent='Copied'
+  }catch{
+    $('copy').textContent='Select text below'
+  }
+  setTimeout(()=>$('copy').textContent='Copy Markdown',2500)
+}
+$('save').onclick=()=>{
+  $('map').toBlob(blob=>{
+    if(!blob) return statusLine('PNG export failed.',true)
+    const link=document.createElement('a')
+    link.href=URL.createObjectURL(blob)
+    link.download='pixhunk.png'
+    link.click()
+    setTimeout(()=>URL.revokeObjectURL(link.href),30000)
+  })
+}
+function statusLine(message,error=false){
+  $('status').textContent=message
+  $('status').className=error?'error':''
+}
+async function readPNG(file){
+  if(!file) return null
+  if(file.size>32*1024*1024) throw Error('Each PNG must be at most 32 MiB.')
+  const bytes=new DataView(await file.slice(0,24).arrayBuffer())
+  if(bytes.byteLength<24 || bytes.getUint32(0)!==0x89504e47 ||
+    bytes.getUint32(4)!==0x0d0a1a0a || bytes.getUint32(12)!==0x49484452)
+    throw Error('Choose a valid PNG file.')
+  const w=bytes.getUint32(16),h=bytes.getUint32(20)
+  if(!w || !h || w*h>8000000 || Math.max(w,h)>16000)
+    throw Error('Use PNGs up to 8 megapixels and 16,000 px per side.')
+  const bitmap=await createImageBitmap(file).catch(()=>null)
+  if(!bitmap || bitmap.width!==w || bitmap.height!==h) throw Error('Cannot decode PNG. Try exporting it again.')
+  const g=surface(w,h)
+  g.drawImage(bitmap,0,0)
+  bitmap.close()
+  return g.canvas
+}
+async function load(){
+  const rev=++revision
+  shots=result=null
+  $('results').hidden=true
+  const files=['a','b','c'].map(id=>$(id).files[0])
+  if(!files[0] || !files[1]) return statusLine('Choose a baseline and an edited screenshot.')
+  statusLine('Reading PNGs…')
+  try{
+    const images=await Promise.all(files.map(readPNG))
+    if(rev!==revision) return
+    const {width,height}=images[0]
+    if(images.some(s=>s && (s.width!==width || s.height!==height)))
+      throw Error('Sizes differ. Capture all PNGs at the same dimensions.')
+    shots=images
+    render()
+    statusLine('Your images · '+width+' × '+height+' · '+(images[2]?'with repeat':'no repeat'))
+  }catch(e){
+    if(rev!==revision) return
+    shots=null
+    $('results').hidden=true
+    statusLine(e.message,true)
+  }
+}
+for(const id of ['a','b','c']) $(id).onchange=load
+$('threshold').oninput=()=>{
+  $('level').value=$('threshold').value
+  render()
+}
+$('overlay').onchange=drawMap
+$('clear').onclick=()=>{
+  for(const id of ['a','b','c']) $(id).value=''
+  $('report').value=''
+  for(const id of ['map','crop']) $(id).width=1
+  load()
+}
+$('demo').onclick=()=>{
+  revision++
+  for(const id of ['a','b','c']) $(id).value=''
+  $('level').value=$('threshold').value=0
+  $('overlay').checked=true
+  shots=[0,1,2].map(sample)
+  statusLine('Example · 900 × 456 · with repeat')
+  render()
+}
+$('demo').click()
+</script>
+</html>
